@@ -3,14 +3,12 @@
 //   node scripts/setup-repo.mjs Weslley08/ulanzi-deck-clima-pro --environment release-validation --dry-run
 import { execFileSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
+import { readFileSync } from 'node:fs';
 
 const RELEASE_PATTERN = 'release/v*';
 const CODEQL_CATEGORY = '.github/workflows/gate.yml:analyze';
 
-// One job stands for all of the Gate, so the pipeline can change its jobs without touching this setting in each
-// repository. A required check that never reports blocks every merge, so these are names seen on a real pull request.
-// CodeQL reports even where its base was never analyzed: it did on the first pull request to develop.
-const CHECKS = ['gate / Passed', 'CodeQL'];
+// Rulesets are the source of truth for required checks and branch policy.
 
 const { values: options, positionals: [repository] } = parseArgs({
   options: {
@@ -72,43 +70,20 @@ ensureDevelopBranch();
 // still requires their actual existence before protecting the branches.
 if (options['bootstrap-only']) process.exit(0);
 
-// Not strict: main holds merge commits that develop never gets, so "up to date with the base" could never be true.
-const protection = (contexts) => ({
-  required_status_checks: { strict: false, contexts },
-  enforce_admins: true,
-  required_pull_request_reviews: { required_approving_review_count: 0 },
-  restrictions: null,
-  allow_force_pushes: false,
-  allow_deletions: false,
-});
-
-function findReleaseRule() {
-  const query = `query($owner: String!, $name: String!) {
-    repository(owner: $owner, name: $name) { id branchProtectionRules(first: 50) { nodes { id pattern } } }
-  }`;
-  const [owner, name] = repository.split('/');
-  const { data } = JSON.parse(gh(['api', 'graphql'], { query, variables: { owner, name } }));
-  return { repositoryId: data.repository.id, rule: data.repository.branchProtectionRules.nodes.find(({ pattern }) => pattern === RELEASE_PATTERN) };
-}
-
-/** The REST API takes no wildcards, so a rule for every release branch has to go through GraphQL. */
-function protectReleaseBranches() {
-  const { repositoryId, rule } = findReleaseRule();
-  const settings = {
-    requiresApprovingReviews: true,
-    requiredApprovingReviewCount: 0,
-    requiresStatusChecks: true,
-    requiresStrictStatusChecks: false,
-    requiredStatusCheckContexts: CHECKS,
-    isAdminEnforced: true,
-    allowsForcePushes: false,
-    // Publishing deletes the release branch.
-    allowsDeletions: true,
-  };
-  const mutation = rule
-    ? { query: 'mutation($input: UpdateBranchProtectionRuleInput!) { updateBranchProtectionRule(input: $input) { clientMutationId } }', variables: { input: { branchProtectionRuleId: rule.id, pattern: RELEASE_PATTERN, ...settings } } }
-    : { query: 'mutation($input: CreateBranchProtectionRuleInput!) { createBranchProtectionRule(input: $input) { clientMutationId } }', variables: { input: { repositoryId, pattern: RELEASE_PATTERN, ...settings } } };
-  change(`protect ${RELEASE_PATTERN}`, ['api', 'graphql'], mutation);
+// Do not downgrade an existing policy on a retry. Bootstrap is handled by the factory;
+// full setup applies the final checks once the plugin actually reports them.
+function protectRulesets() {
+  const endpoint = `repos/${repository}/rulesets`;
+  const listed = JSON.parse(gh(['api', '--paginate', '--slurp', `${endpoint}?includes_parents=false&per_page=100`])).flat();
+  if (!Array.isArray(listed)) throw new Error('Invalid ruleset list');
+  for (const name of ['develop', 'main', 'release', 'tags']) {
+    const body = JSON.parse(readFileSync(new URL(`../templates/rulesets/${name}.json`, import.meta.url), 'utf8'));
+    const matches = listed.filter(rule => rule.name === body.name);
+    if (matches.length > 1) throw new Error(`Ambiguous ruleset: ${body.name}`);
+    const existing = matches[0];
+    const path = existing ? `${endpoint}/${existing.id}` : endpoint;
+    change(`protect ${name === 'release' ? RELEASE_PATTERN : name}`, ['api', '-X', existing ? 'PUT' : 'POST', path], body);
+  }
 }
 
 function environmentHasPolicy() {
@@ -167,8 +142,5 @@ if (environment) {
     change(`give that environment to ${RELEASE_PATTERN} only`, ['api', '-X', 'POST', `repos/${repository}/environments/${environment}/deployment-branch-policies`], { name: RELEASE_PATTERN, type: 'branch' });
   }
 }
-for (const branch of ['develop', 'main']) {
-  change(`protect ${branch}`, ['api', '-X', 'PUT', `repos/${repository}/branches/${branch}/protection`], protection(CHECKS));
-  removeOldCodeqlAnalyses(branch);
-}
-protectReleaseBranches();
+protectRulesets();
+for (const branch of ['develop', 'main']) removeOldCodeqlAnalyses(branch);
