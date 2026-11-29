@@ -11,7 +11,8 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const FAKE_GH = pathToFileURL(join(root, 'test', 'support', 'fake-gh.mjs')).href;
 const REPOSITORY = 'Weslley08/example';
 const POLICIES = `api repos/${REPOSITORY}/environments/release-validation/deployment-branch-policies`;
-const NO_RULES = ['api graphql', { data: { repository: { id: 'R1', branchProtectionRules: { nodes: [] } } } }];
+const RULESETS = `api --paginate --slurp repos/${REPOSITORY}/rulesets?includes_parents=false&per_page=100`;
+const NO_RULES = [RULESETS, [[]]];
 const DEVELOP_REFS = `api repos/${REPOSITORY}/git/matching-refs/heads/develop`;
 const MAIN_REF = `api repos/${REPOSITORY}/git/ref/heads/main`;
 const SHA = 'a'.repeat(40);
@@ -30,7 +31,7 @@ function setupRepo(args = [REPOSITORY, '--environment', 'release-validation'], r
 }
 
 const callsTo = (calls, ...start) => calls.filter((args) => start.every((word, i) => args[i] === word));
-const requiredIn = (body) => body.required_status_checks.contexts;
+const requiredIn = (body) => body.rules.find(rule => rule.type === 'required_status_checks')?.parameters.required_status_checks.map(check => check.context);
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'ulanzi-pipeline-setup-'));
@@ -45,25 +46,20 @@ test('each branch of the flow requires the check that stands for the Gate, and C
   const { status, calls, stderr } = setupRepo();
   assert.equal(status, 0, stderr);
 
-  const protections = callsTo(calls, 'api', '-X', 'PUT').filter((args) => args[3].endsWith('/protection'));
-  assert.deepEqual(protections.map((args) => args[3].split('/').at(-2)), ['develop', 'main']);
-  for (const args of protections) {
-    const body = args.at(-1);
+  const protections = callsTo(calls, 'api', '-X', 'POST').filter(args => args[3].endsWith('/rulesets')).map(args => args.at(-1));
+  assert.deepEqual(protections.map(body => body.name), ['ulanzi-develop', 'ulanzi-main', 'ulanzi-release', 'ulanzi-tags']);
+  for (const body of protections.slice(0, 3)) {
     assert.deepEqual(requiredIn(body), ['gate / Passed', 'CodeQL']);
-    assert.equal(body.required_status_checks.strict, false, 'develop never holds the merge commits of main');
-    assert.equal(body.enforce_admins, true);
-    assert.equal(body.allow_deletions, false);
+    assert.equal(body.rules.find(rule => rule.type === 'required_status_checks').parameters.strict_required_status_checks_policy, false);
+    assert.deepEqual(body.bypass_actors, []);
+    assert.ok(body.rules.some(rule => rule.type === 'non_fast_forward'));
+    const pr = body.rules.find(rule => rule.type === 'pull_request').parameters;
+    assert.equal(pr.required_approving_review_count, body.name === 'ulanzi-main' ? 1 : 0);
+    assert.equal(pr.required_review_thread_resolution, true);
+    assert.equal(pr.dismiss_stale_reviews_on_push, body.name === 'ulanzi-main');
+    assert.equal(body.rules.some(rule => rule.type === 'deletion'), body.name !== 'ulanzi-release');
   }
-
-  const [, rule] = callsTo(calls, 'api', 'graphql').map((args) => args.at(-1));
-  assert.match(rule.query, /createBranchProtectionRule/);
-  const { input } = rule.variables;
-  assert.equal(input.pattern, 'release/v*');
-  assert.equal(input.repositoryId, 'R1');
-  assert.equal(input.allowsDeletions, true, 'publishing deletes the release branch');
-  assert.equal(input.requiresStrictStatusChecks, false);
-  assert.deepEqual(input.requiredStatusCheckContexts, requiredIn(protections[0].at(-1)), 'every branch of the flow requires the same checks');
-
+  assert.deepEqual(protections[3].rules.map(rule => rule.type), ['update', 'deletion']);
   const [merging] = callsTo(calls, 'api', '-X', 'PATCH').map((args) => args.at(-1));
   assert.deepEqual(merging, { allow_merge_commit: true, allow_squash_merge: false, allow_rebase_merge: false, allow_auto_merge: true });
   const [policy] = callsTo(calls, 'api', '-X', 'POST').filter((args) => args[3].endsWith('deployment-branch-policies'));
@@ -84,7 +80,7 @@ test('the required name is the job in the workflow, as a repository that follows
   const gate = readFileSync(join(root, '.github', 'workflows', 'gate.yml'), 'utf8');
   assert.match(gate, /^ {2}passed:\r?\n {4}name: Passed\r?$/m);
   assert.match(readFileSync(join(root, 'templates', 'gate.yml'), 'utf8'), /^ {2}gate:\r?$/m);
-  assert.match(readFileSync(join(root, 'scripts', 'setup-repo.mjs'), 'utf8'), /'gate \/ Passed'/);
+  assert.ok(requiredIn(JSON.parse(readFileSync(join(root, 'templates', 'rulesets', 'main.json'), 'utf8'))).includes('gate / Passed'));
 });
 
 test('a plugin that keeps no secret gets no environment', () => {
@@ -95,13 +91,11 @@ test('a plugin that keeps no secret gets no environment', () => {
 
 test('running it again updates the rule and adds no second policy', () => {
   const { status, calls } = setupRepo(undefined, [
-    ['api graphql', { data: { repository: { id: 'R1', branchProtectionRules: { nodes: [{ id: 'P1', pattern: 'release/v*' }] } } } }],
+    [RULESETS, [[{id: 1, name: 'ulanzi-develop'}, {id: 2, name: 'ulanzi-main'}, {id: 3, name: 'ulanzi-release'}, {id: 4, name: 'ulanzi-tags'}]]],
     [POLICIES, { branch_policies: [{ name: 'release/v*' }] }],
   ]);
   assert.equal(status, 0);
-  const [, rule] = callsTo(calls, 'api', 'graphql').map((args) => args.at(-1));
-  assert.match(rule.query, /updateBranchProtectionRule/);
-  assert.equal(rule.variables.input.branchProtectionRuleId, 'P1');
+  assert.deepEqual(callsTo(calls, 'api', '-X', 'PUT').filter(args => args[3].includes('/rulesets/')).map(args => args[3].split('/').at(-1)), ['1', '2', '3', '4']);
   assert.equal(callsTo(calls, 'api', '-X', 'POST').length, 0);
 });
 
@@ -144,7 +138,7 @@ test('a dry run changes nothing and says what it would do', () => {
   const { status, stdout, calls } = setupRepo([REPOSITORY, '--environment', 'release-validation', '--dry-run'], ANALYSIS_REPLIES);
   assert.equal(status, 0);
   assert.deepEqual(calls.filter((args) => args[1] === '-X' && args[2] !== 'GET'), []);
-  assert.equal(callsTo(calls, 'api', 'graphql').length, 1, 'only the read that finds the existing rule');
+  assert.equal(callsTo(calls, 'api', '--paginate', '--slurp').length, 1, 'only the read that finds the existing rulesets');
   assert.match(stdout, /Would: protect develop/);
   assert.match(stdout, /Would: protect release\/v\*/);
   assert.match(stdout, /Would: remove the CodeQL analyses named \.github\/workflows\/codeql\.yml:analyze from develop/);
